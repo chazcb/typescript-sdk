@@ -398,7 +398,15 @@ function isZodError(error: unknown): error is { format(): unknown } {
   );
 }
 
-function errorToResult<T>(error: unknown): Result<T> {
+/**
+ * Converts a thrown error to a JSON-RPC error result.
+ *
+ * `RequestError`s keep their code and data, Zod validation errors become
+ * invalid-params errors, and anything else becomes an internal error.
+ *
+ * @internal
+ */
+export function errorToResult<T>(error: unknown): Result<T> {
   if (error instanceof RequestError) {
     return error.toResult();
   }

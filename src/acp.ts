@@ -34,7 +34,20 @@ export type {
   SendRequestOptions,
 } from "./jsonrpc.js";
 
+export type {
+  InterceptorCall,
+  InterceptorDirection,
+  InterceptorNext,
+  NotificationInterceptor,
+  RequestInterceptor,
+} from "./interceptors.js";
+
 import type { Stream } from "./stream.js";
+import { InterceptorRegistry } from "./interceptors.js";
+import type {
+  NotificationInterceptor,
+  RequestInterceptor,
+} from "./interceptors.js";
 import { Connection, Handled, HandlerRegistration } from "./jsonrpc.js";
 import type {
   AnyMessage,
@@ -228,12 +241,39 @@ class AcpContext {
     mapResponse?: (response: Resp) => Output,
     options?: SendRequestOptions,
   ): Promise<Output> {
-    return this.cx.sendRequest(method, params, mapResponse, options);
+    const interceptors = interceptorRegistries.get(this.cx);
+    if (!interceptors || interceptors.isEmpty) {
+      return this.cx.sendRequest(method, params, mapResponse, options);
+    }
+
+    const spec = outboundRequestSpec(method);
+    return interceptors.runRequest(
+      method,
+      "outbound",
+      spec !== undefined,
+      params,
+      (rewritten) => parseParams(spec?.params, rewritten),
+      (finalParams) =>
+        this.cx.sendRequest(method, finalParams as Req, mapResponse, options),
+    ) as Promise<Output>;
   }
 
   /** @internal */
   protected sendNotification<N>(method: string, params?: N): Promise<void> {
-    return this.cx.sendNotification(method, params);
+    const interceptors = interceptorRegistries.get(this.cx);
+    if (!interceptors || interceptors.isEmpty) {
+      return this.cx.sendNotification(method, params);
+    }
+
+    const spec = outboundNotificationSpec(method);
+    return interceptors.runNotification(
+      method,
+      "outbound",
+      spec !== undefined,
+      params,
+      (rewritten) => parseParams(spec?.params, rewritten),
+      (finalParams) => this.cx.sendNotification(method, finalParams as N),
+    );
   }
 
   /** @internal */
@@ -1085,14 +1125,28 @@ function registerAppRequest<Params, Response, WireResponse, Context>(
     requestId: JsonRpcId,
   ) => Context,
   handler: (context: Context) => MaybePromise<Response>,
+  interceptors: InterceptorRegistry,
 ): void {
   builder.onReceiveRequest<Params, WireResponse>(
     spec.method,
     (params) => parseParams(spec.params, params),
     async (params, responder, cx) => {
-      const response = await handler(
-        context(params, cx, responder.signal, responder.id),
-      );
+      const dispatch = async (finalParams: unknown) =>
+        handler(
+          context(finalParams as Params, cx, responder.signal, responder.id),
+        );
+      const response = (
+        interceptors.isEmpty
+          ? await dispatch(params)
+          : await interceptors.runRequest(
+              spec.method,
+              "inbound",
+              true,
+              params,
+              (rewritten) => parseParams(spec.params, rewritten),
+              dispatch,
+            )
+      ) as Response;
       await responder.respond(
         (spec.mapResponse
           ? spec.mapResponse(response)
@@ -1111,11 +1165,26 @@ function registerAppNotification<Params, Context>(
     signal: AbortSignal,
   ) => Context,
   handler: (context: Context) => MaybePromise<void>,
+  interceptors: InterceptorRegistry,
 ): void {
   builder.onReceiveNotification(
     spec.method,
     (params) => parseParams(spec.params, params),
-    (params, cx) => handler(context(params, cx, cx.signal)),
+    async (params, cx) => {
+      const dispatch = async (finalParams: unknown) =>
+        handler(context(finalParams as Params, cx, cx.signal));
+      if (interceptors.isEmpty) {
+        return dispatch(params);
+      }
+      return interceptors.runNotification(
+        spec.method,
+        "inbound",
+        true,
+        params,
+        (rewritten) => parseParams(spec.params, rewritten),
+        dispatch,
+      );
+    },
   );
 }
 
@@ -1632,6 +1701,105 @@ export type ClientNotificationParamsByMethod = {
     : never;
 };
 
+/**
+ * Registrar passed to interceptor functions.
+ *
+ * Wrappers register by wire method name and run around calls in both
+ * directions: inbound handler dispatch and outbound context sends. Built-in
+ * method literals give wrappers typed params and a return type checked
+ * against that method's response; `"*"` wraps every method of that kind with
+ * the untyped shape; unknown extension names register untyped.
+ *
+ * Per-method chains compose in registration order (outermost first) across
+ * all `use()` calls on the app.
+ */
+export interface AcpInterceptorRegistrar {
+  /**
+   * Registers a wrapper around requests.
+   */
+  onRequest<Method extends AgentRequestMethod>(
+    method: Method,
+    wrapper: RequestInterceptor<
+      AgentRequestParamsByMethod[Method],
+      AgentRequestResponsesByMethod[Method]
+    >,
+  ): this;
+  onRequest<Method extends ClientRequestMethod>(
+    method: Method,
+    wrapper: RequestInterceptor<
+      ClientRequestParamsByMethod[Method],
+      ClientRequestResponsesByMethod[Method]
+    >,
+  ): this;
+  onRequest(method: string, wrapper: RequestInterceptor): this;
+
+  /**
+   * Registers a wrapper around notifications.
+   */
+  onNotification<Method extends AgentNotificationMethod>(
+    method: Method,
+    wrapper: NotificationInterceptor<AgentNotificationParamsByMethod[Method]>,
+  ): this;
+  onNotification<Method extends ClientNotificationMethod>(
+    method: Method,
+    wrapper: NotificationInterceptor<ClientNotificationParamsByMethod[Method]>,
+  ): this;
+  onNotification(method: string, wrapper: NotificationInterceptor): this;
+}
+
+/**
+ * Interceptor registered with `agent().use(...)` or `client().use(...)`.
+ *
+ * The function runs once at `use()` time and registers wrappers for
+ * cross-cutting concerns — tracing, authorization, auditing, request/response
+ * shaping — that run around ACP calls.
+ */
+export type AcpInterceptor = (acp: AcpInterceptorRegistrar) => void;
+
+function interceptorRegistrar(
+  registry: InterceptorRegistry,
+): AcpInterceptorRegistrar {
+  const registrar = {
+    onRequest(method: string, wrapper: RequestInterceptor) {
+      registry.addRequest(method, wrapper);
+      return registrar;
+    },
+    onNotification(method: string, wrapper: NotificationInterceptor) {
+      registry.addNotification(method, wrapper);
+      return registrar;
+    },
+  };
+  return registrar as AcpInterceptorRegistrar;
+}
+
+const interceptorRegistries = new WeakMap<
+  ConnectionContext,
+  InterceptorRegistry
+>();
+
+function attachInterceptors(
+  cx: ConnectionContext,
+  registry: InterceptorRegistry,
+): void {
+  interceptorRegistries.set(cx, registry);
+}
+
+function outboundRequestSpec(
+  method: string,
+): AcpRequestSpec<unknown, unknown, unknown> | undefined {
+  return (clientRequestSpecsByMethod[method] ??
+    agentRequestSpecsByMethod[method]) as
+    AcpRequestSpec<unknown, unknown, unknown> | undefined;
+}
+
+function outboundNotificationSpec(
+  method: string,
+): AcpNotificationSpec<unknown> | undefined {
+  return (clientNotificationSpecsByMethod[method] ??
+    agentNotificationSpecsByMethod[method]) as
+    AcpNotificationSpec<unknown> | undefined;
+}
+
 function agentRequestContext<Params>(
   params: Params,
   client: AgentContext,
@@ -1771,6 +1939,7 @@ function runConnectHandlers<ConnectionHandle extends AcpConnection>(
 }
 
 const appBuilder = Symbol("appBuilder");
+const appInterceptors = Symbol("appInterceptors");
 const runAgentConnectHandlers = Symbol("runAgentConnectHandlers");
 const runClientConnectHandlers = Symbol("runClientConnectHandlers");
 
@@ -1809,6 +1978,7 @@ export function agent(options?: AppOptions): AgentApp {
 export class AgentApp {
   private readonly builder = Connection.builder();
   private readonly connectHandlers: AgentConnectHandler[] = [];
+  private readonly interceptors = new InterceptorRegistry();
 
   constructor(options: AppOptions = {}) {
     if (options.name) {
@@ -1819,6 +1989,23 @@ export class AgentApp {
   /** @internal */
   [appBuilder](): ConnectionBuilder {
     return this.builder;
+  }
+
+  /** @internal */
+  [appInterceptors](): InterceptorRegistry {
+    return this.interceptors;
+  }
+
+  /**
+   * Registers an interceptor that wraps ACP calls on this app's connections.
+   *
+   * The interceptor function runs once, immediately; the wrappers it registers
+   * run around inbound handler dispatch and outbound context sends. Chains
+   * compose in registration order (outermost first) across `use()` calls.
+   */
+  use(interceptor: AcpInterceptor): this {
+    interceptor(interceptorRegistrar(this.interceptors));
+    return this;
   }
 
   /** @internal */
@@ -1981,6 +2168,7 @@ export class AgentApp {
           requestId,
         ),
       handler,
+      this.interceptors,
     );
     return this;
   }
@@ -1995,6 +2183,7 @@ export class AgentApp {
       (params, cx, signal) =>
         agentNotificationContext(params, AgentContext.create(cx), signal),
       handler,
+      this.interceptors,
     );
     return this;
   }
@@ -2013,6 +2202,10 @@ export class AgentApp {
 
     const [thisStream, peerStream] = memoryStreamPair();
     const peerRawConnection = target[appBuilder]().connect(peerStream);
+    attachInterceptors(
+      peerRawConnection.getContext(),
+      target[appInterceptors](),
+    );
     const peerConnection = clientConnection(peerRawConnection);
     const state = this.openStreamConnection(thisStream);
     void state.rawConnection.closed.then(() => peerConnection.close());
@@ -2030,6 +2223,7 @@ export class AgentApp {
 
   private openStreamConnection(stream: Stream): AgentConnectionState {
     const rawConnection = this.builder.connect(stream);
+    attachInterceptors(rawConnection.getContext(), this.interceptors);
     return {
       rawConnection,
       connection: agentConnection(rawConnection, this.connectHandlers),
@@ -2058,6 +2252,7 @@ export function client(options?: AppOptions): ClientApp {
 export class ClientApp {
   private readonly builder = Connection.builder();
   private readonly connectHandlers: ClientConnectHandler[] = [];
+  private readonly interceptors = new InterceptorRegistry();
 
   constructor(options: AppOptions = {}) {
     if (options.name) {
@@ -2073,6 +2268,23 @@ export class ClientApp {
   /** @internal */
   [appBuilder](): ConnectionBuilder {
     return this.builder;
+  }
+
+  /** @internal */
+  [appInterceptors](): InterceptorRegistry {
+    return this.interceptors;
+  }
+
+  /**
+   * Registers an interceptor that wraps ACP calls on this app's connections.
+   *
+   * The interceptor function runs once, immediately; the wrappers it registers
+   * run around inbound handler dispatch and outbound context sends. Chains
+   * compose in registration order (outermost first) across `use()` calls.
+   */
+  use(interceptor: AcpInterceptor): this {
+    interceptor(interceptorRegistrar(this.interceptors));
+    return this;
   }
 
   /** @internal */
@@ -2230,6 +2442,7 @@ export class ClientApp {
           requestId,
         ),
       handler,
+      this.interceptors,
     );
     return this;
   }
@@ -2244,6 +2457,7 @@ export class ClientApp {
       (params, cx, signal) =>
         clientNotificationContext(params, ClientContext.create(cx), signal),
       handler,
+      this.interceptors,
     );
     return this;
   }
@@ -2257,6 +2471,10 @@ export class ClientApp {
 
     const [thisStream, peerStream] = memoryStreamPair();
     const peerRawConnection = target[appBuilder]().connect(peerStream);
+    attachInterceptors(
+      peerRawConnection.getContext(),
+      target[appInterceptors](),
+    );
     const peerConnection = agentConnection(peerRawConnection);
     const state = this.openStreamConnection(thisStream);
     void state.rawConnection.closed.then(() => peerConnection.close());
@@ -2274,6 +2492,7 @@ export class ClientApp {
 
   private openStreamConnection(stream: Stream): ClientConnectionState {
     const rawConnection = this.builder.connect(stream);
+    attachInterceptors(rawConnection.getContext(), this.interceptors);
     return {
       rawConnection,
       connection: clientConnection(rawConnection, this.connectHandlers),
